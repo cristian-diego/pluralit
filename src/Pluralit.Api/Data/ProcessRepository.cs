@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Pluralit.Api.Models;
 using Pluralit.Api.Models.Entities;
@@ -25,7 +26,7 @@ public class ProcessRepository : IProcessRepository
         };
 
         _db.Processes.Add(entity);
-        await _db.SaveChangesAsync();
+        await SaveWithRetryAsync();
         return entity;
     }
 
@@ -33,12 +34,14 @@ public class ProcessRepository : IProcessRepository
     {
         return await _db.Processes
             .Include(p => p.FileResults)
+            .AsNoTracking()
             .FirstOrDefaultAsync(p => p.Id == id);
     }
 
     public async Task<List<ProcessEntity>> GetAllAsync()
     {
         return await _db.Processes
+            .AsNoTracking()
             .OrderByDescending(p => p.StartedAt)
             .ToListAsync();
     }
@@ -52,7 +55,7 @@ public class ProcessRepository : IProcessRepository
         if (errorMessage is not null)
             entity.ErrorMessage = errorMessage;
 
-        await _db.SaveChangesAsync();
+        await SaveWithRetryAsync();
     }
 
     public async Task UpdateProgressAsync(Guid id, int processedFiles)
@@ -61,7 +64,7 @@ public class ProcessRepository : IProcessRepository
         if (entity is null) return;
 
         entity.ProcessedFiles = processedFiles;
-        await _db.SaveChangesAsync();
+        await SaveWithRetryAsync();
     }
 
     public async Task SetCompletedAsync(Guid id)
@@ -71,19 +74,39 @@ public class ProcessRepository : IProcessRepository
 
         entity.Status = ProcessStatus.Completed;
         entity.CompletedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync();
+        await SaveWithRetryAsync();
     }
 
     public async Task AddFileResultAsync(FileResultEntity fileResult)
     {
         _db.FileResults.Add(fileResult);
-        await _db.SaveChangesAsync();
+        await SaveWithRetryAsync();
     }
 
     public async Task<List<FileResultEntity>> GetFileResultsAsync(Guid processId)
     {
         return await _db.FileResults
+            .AsNoTracking()
             .Where(f => f.ProcessId == processId)
             .ToListAsync();
+    }
+
+    // SQLite can throw "database is locked" under concurrent writes.
+    // Retry with exponential backoff to handle transient lock contention.
+    private async Task SaveWithRetryAsync(int maxRetries = 5)
+    {
+        for (var attempt = 0; attempt <= maxRetries; attempt++)
+        {
+            try
+            {
+                await _db.SaveChangesAsync();
+                return;
+            }
+            catch (DbUpdateException ex)
+                when (attempt < maxRetries && ex.InnerException is SqliteException { SqliteErrorCode: 5 }) // SQLITE_BUSY
+            {
+                await Task.Delay(50 * (attempt + 1));
+            }
+        }
     }
 }
