@@ -1,15 +1,15 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
-using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Pluralit.Api.Data;
 
 namespace Pluralit.IntegrationTests;
 
-public class CustomWebApplicationFactory : WebApplicationFactory<Program>
+public class CustomWebApplicationFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
-    private SqliteConnection? _connection;
+    private readonly string _dbPath = Path.Combine(
+        Path.GetTempPath(), $"pluralit_inttest_{Guid.NewGuid():N}.db");
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -21,24 +21,30 @@ public class CustomWebApplicationFactory : WebApplicationFactory<Program>
             if (descriptor is not null)
                 services.Remove(descriptor);
 
-            // Keep a persistent connection for in-memory SQLite
-            _connection = new SqliteConnection("Data Source=:memory:");
-            _connection.Open();
-
+            // File-based SQLite with WAL for concurrency resilience
             services.AddDbContext<AppDbContext>(options =>
-                options.UseSqlite(_connection));
+                options.UseSqlite($"Data Source={_dbPath}"));
         });
 
         builder.UseEnvironment("Testing");
     }
 
-    protected override void Dispose(bool disposing)
+    public async Task InitializeAsync()
     {
-        base.Dispose(disposing);
-        if (disposing)
+        // Force app creation and DB setup before any test runs
+        using var scope = Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
+    }
+
+    async Task IAsyncLifetime.DisposeAsync()
+    {
+        await DisposeAsync();
+        foreach (var ext in new[] { "", "-wal", "-shm" })
         {
-            _connection?.Close();
-            _connection?.Dispose();
+            var file = _dbPath + ext;
+            if (File.Exists(file)) File.Delete(file);
         }
     }
 }

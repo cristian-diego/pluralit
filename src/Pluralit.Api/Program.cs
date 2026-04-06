@@ -20,9 +20,10 @@ builder.Host.UseSerilog((context, config) =>
 });
 
 // EF Core + SQLite
+var defaultDb = Path.Combine(AppContext.BaseDirectory, $"pluralit_{Environment.ProcessId}.db");
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("DefaultConnection")
-        ?? "Data Source=pluralit.db"));
+        ?? $"Data Source={defaultDb}"));
 
 // Repository
 builder.Services.AddScoped<IProcessRepository, ProcessRepository>();
@@ -63,11 +64,22 @@ builder.Services.AddSwaggerGen(options =>
 
 var app = builder.Build();
 
-// Ensure DB is created
+// Ensure DB is created with retry for concurrent test scenarios
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    await db.Database.EnsureCreatedAsync();
+    for (var attempt = 0; attempt < 5; attempt++)
+    {
+        try
+        {
+            await db.Database.EnsureCreatedAsync();
+            break;
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException) when (attempt < 4)
+        {
+            await Task.Delay(100 * (attempt + 1));
+        }
+    }
 }
 
 app.UseExceptionHandler();
